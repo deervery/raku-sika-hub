@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 )
 
 // HandlePrinterJob handles DELETE /printer/jobs/{id}.
@@ -34,6 +35,54 @@ func (h *Handler) HandlePrinterJob(w http.ResponseWriter, r *http.Request) {
 	}
 	h.logger.Info("print job cancelled via admin API: %s", jobID)
 	writeSuccess(w, "印刷ジョブを削除しました。")
+}
+
+// JobResultResponse is returned by GET /printer/jobs/{id}/result.
+type JobResultResponse struct {
+	Status     string     `json:"status"`
+	JobID      string     `json:"jobId"`
+	Finished   bool       `json:"finished"`
+	Outcome    string     `json:"outcome,omitempty"`
+	Message    string     `json:"message,omitempty"`
+	Reasons    []string   `json:"reasons,omitempty"`
+	Pages      int        `json:"pages,omitempty"`
+	Completed  int        `json:"completed,omitempty"`
+	FinishedAt *time.Time `json:"finishedAt,omitempty"`
+}
+
+// HandlePrinterJobResult handles GET /printer/jobs/{id}/result.
+//
+// A multi-label job can outlast the print request, which then answers
+// "pending" (送信しました). This is where the tablet can ask what the printer
+// finally reported for it: finished=false while it is still printing.
+func (h *Handler) HandlePrinterJobResult(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	jobID := strings.TrimSpace(r.PathValue("id"))
+	if jobID == "" {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "ジョブ ID が指定されていません。")
+		return
+	}
+	res, ok, err := h.printer.JobResult(jobID)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_REQUEST", err.Error())
+		return
+	}
+	resp := JobResultResponse{Status: "ok", JobID: jobID, Finished: ok}
+	if ok {
+		resp.Outcome = string(res.Outcome)
+		resp.Message = res.Message
+		resp.Reasons = res.Reasons
+		resp.Pages = res.Pages
+		resp.Completed = res.Completed
+		if !res.FinishedAt.IsZero() {
+			t := res.FinishedAt
+			resp.FinishedAt = &t
+		}
+	}
+	writeJSON(w, http.StatusOK, resp)
 }
 
 // HandlePrinterJobRestart handles POST /printer/jobs/{id}/restart.

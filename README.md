@@ -46,6 +46,7 @@ Hub README は「アプリ仕様と API」、Ops README は「端末運用手順
 | POST | `/printer/preview` | ラベルプレビュー画像（PNG） |
 | POST | `/printer/test` | テスト印刷 |
 | GET / DELETE | `/printer/queue` | CUPS キュー確認 / 全削除 |
+| GET | `/printer/jobs/{id}/result` | rakuql のジョブの最終結果（`finished=false` は印刷中）。60 秒を超えて `pending` で返った複数枚ジョブの結果確認用 |
 | GET | `/scanner/scan` | バーコード最新スキャン値（消費型） |
 
 ### アクセス制御

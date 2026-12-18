@@ -130,6 +130,9 @@ func (b *Brother) printRaw(status PrinterStatus, pngPath string, copies int, tim
 	if result.State == "done" && usesQLBackend(status.DeviceURI) {
 		return b.confirmWithPrinter(result, timing)
 	}
+	if result.State == "pending" && result.JobID != "" && usesQLBackend(status.DeviceURI) {
+		go b.followPendingResult(result.JobID, pendingFollowLimit(copies))
+	}
 	return result, nil
 }
 

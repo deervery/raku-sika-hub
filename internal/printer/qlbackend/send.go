@@ -19,8 +19,8 @@ const (
 	// OutcomeFailed: the printer reported a problem, or stopped answering
 	// part-way through. The label may not have come out.
 	OutcomeFailed Outcome = "failed"
-	// OutcomeUnconfirmed: the printer answered nothing at all, before or
-	// after. The bytes went out, but whether a label came out is unknown.
+	// OutcomeUnconfirmed: the printer did not confirm all labels. Never
+	// replay raster data on the strength of a missing notification.
 	OutcomeUnconfirmed Outcome = "unconfirmed"
 	// OutcomeCanceled: CUPS canceled the job while it was being sent.
 	OutcomeCanceled Outcome = "canceled"
@@ -29,14 +29,15 @@ const (
 // Result is what the backend reports for one job. raku-sika-hub reads it to
 // tell the tablet what really happened.
 type Result struct {
-	JobID      string    `json:"jobId"`
-	Outcome    Outcome   `json:"outcome"`
-	Message    string    `json:"message"`
-	Reasons    []string  `json:"reasons,omitempty"`
-	Pages      int       `json:"pages"`
-	Completed  int       `json:"completed"`
-	Muted      bool      `json:"muted,omitempty"`
-	FinishedAt time.Time `json:"finishedAt"`
+	JobID           string    `json:"jobId"`
+	Outcome         Outcome   `json:"outcome"`
+	Message         string    `json:"message"`
+	Reasons         []string  `json:"reasons,omitempty"`
+	Pages           int       `json:"pages"`
+	Completed       int       `json:"completed"`
+	SilentAfterSend bool      `json:"silentAfterSend,omitempty"`
+	Muted           bool      `json:"muted,omitempty"`
+	FinishedAt      time.Time `json:"finishedAt"`
 }
 
 // problemReasons are every printer-state-reason this backend sets, so that a
@@ -69,6 +70,7 @@ type Sender struct {
 	// started is when Send began, so that each logged frame carries how far
 	// into the job it came.
 	started time.Time
+	guard   silenceGuard
 }
 
 // NewSender returns a Sender with the timeouts used in production.
@@ -138,6 +140,10 @@ func (s *Sender) Send(ctx context.Context, dev io.ReadWriteCloser, job Job, data
 		if p, bad := reply.MediaMismatch(job.Media); bad {
 			return s.failProblems(res, []Problem{p})
 		}
+		// Only a clean preflight clears the latch left by an earlier job.
+		if err := s.guard.clear(); err != nil {
+			s.debugf("cannot clear silence guard: %v", err)
+		}
 		if reply.TwoColorRoll() && !job.TwoColor {
 			if two, err := ToTwoColor(data); err != nil {
 				fmt.Fprintf(s.Log, "DEBUG: %v\n", err)
@@ -147,6 +153,9 @@ func (s *Sender) Send(ctx context.Context, dev io.ReadWriteCloser, job Job, data
 			}
 		}
 	} else {
+		if s.guard.active() {
+			return s.fail(res, "前回の印刷中にプリンタの応答が途切れ、まだ戻っていません。今回は印刷データを送りませんでした。排紙とロールを確認し、"+powerCycleOnly+"印刷キューも確認してください。", "other-error", nil)
+		}
 		// The printer takes data but answers nothing. It still prints in this
 		// state (office, 2026-09-25), so send anyway; the result is then
 		// reported as unconfirmed rather than printed.
@@ -232,7 +241,7 @@ func (s *Sender) Send(ctx context.Context, dev io.ReadWriteCloser, job Job, data
 			// apart from a printer that has stopped talking (siknue
 			// 2026-10-06 20:02, hakodate 14:21: neither was recorded,
 			// because CUPS keeps no DEBUG lines).
-			pr := s.probe(dev, frames)
+			pr := s.probe(dev, frames, job.Pages-res.Completed)
 			res.Completed = min(job.Pages, res.Completed+pr.completed)
 			if res.Completed == job.Pages {
 				s.info("印刷完了の知らせが遅れて届きました")
@@ -243,7 +252,22 @@ func (s *Sender) Send(ctx context.Context, dev io.ReadWriteCloser, job Job, data
 					return abort(s.failProblems(res, ps))
 				}
 			}
-			return abort(s.fail(res, noCompletionMessage(job.Pages, res.Completed, pr.answered), "other-error", nil))
+			if pr.completed > 0 {
+				// A real completion restarts the per-label clock, even if it
+				// arrived during the probe. Never send the raster again.
+				timeout.Reset(s.PerPageTimeout)
+				continue
+			}
+			res.Outcome = OutcomeUnconfirmed
+			res.SilentAfterSend = !pr.answered
+			if res.SilentAfterSend {
+				if err := s.guard.set(); err != nil {
+					s.debugf("cannot record silence guard: %v", err)
+				}
+			}
+			res.Message = noCompletionMessage(job.Pages, res.Completed, pr.answered)
+			s.info(res.Message)
+			return abort(res)
 		case <-ctx.Done():
 			return s.cancel(dev, res)
 		}
@@ -304,7 +328,7 @@ const checkRoll = "ロールが残っているか確かめ、なくなってい�
 func (s *Sender) failMidJob(dev io.Writer, frames <-chan Status, res Result, ps []Problem) Result {
 	_ = s.writeAll(dev, cmdReset)
 	s.drain(frames)
-	if pr := s.probe(dev, frames); !pr.answered {
+	if pr := s.probe(dev, frames, 0); !pr.answered {
 		ps = append(ps, Problem{Message: "プリンタが応答しなくなっています。ロールが残っているかも確かめ、直したあと、" + powerCycleOnly + "再送信してください。", Reason: "other-error"})
 	}
 	return s.failProblems(res, ps)
@@ -315,9 +339,9 @@ func (s *Sender) failMidJob(dev io.Writer, frames <-chan Status, res Result, ps 
 func noCompletionMessage(pages, completed int, answered bool) string {
 	head := fmt.Sprintf("プリンタから印刷完了の知らせが届きませんでした（%d 枚中 %d 枚）。", pages, completed)
 	if answered {
-		return head + "ラベルが出ていれば再送信は不要です。出ていなければ再送信し、それでも出なければ" + powerCycleOnly + "再送信してください。"
+		return head + "ラベルが出ていれば再送信は不要です。印刷キューと排紙を確認し、不足分だけ印刷してください。"
 	}
-	return head + "プリンタが応答しなくなっています。ラベルが出ていなければ、" + checkRoll + powerCycleOnly + "再送信してください。"
+	return head + "プリンタが応答しなくなっています。排紙を確認し、" + checkRoll + powerCycleOnly + "印刷キューを確認して、不足分だけ印刷してください。"
 }
 
 type probeResult struct {
@@ -328,7 +352,7 @@ type probeResult struct {
 
 // probe asks a printer that went quiet mid-job for its status, and logs what
 // comes back.
-func (s *Sender) probe(dev io.Writer, frames <-chan Status) probeResult {
+func (s *Sender) probe(dev io.Writer, frames <-chan Status, missing int) probeResult {
 	var pr probeResult
 	if err := s.writeAll(dev, cmdStatusRequest); err != nil {
 		s.debugf("probe: status request not sent: %v", err)
@@ -347,13 +371,22 @@ func (s *Sender) probe(dev io.Writer, frames <-chan Status) probeResult {
 			switch st.Type {
 			case TypePrintingCompleted:
 				pr.completed++
+				if missing > 0 && pr.completed >= missing {
+					return pr
+				}
 			case TypeReply, TypeErrorOccurred:
 				pr.answered, pr.reply = true, st
 				s.debugf("probe: printer answered (phase %02x, errors %02x%02x, late completions %d)", st.Phase, st.Err1, st.Err2, pr.completed)
-				return pr
+				// A clean status reply can precede a delayed completion.
+				// Keep listening within the original probe deadline.
+				if missing == 0 || st.Type == TypeErrorOccurred || len(st.Problems()) > 0 {
+					return pr
+				}
 			}
 		case <-t.C:
-			s.debugf("probe: no answer within %s (late completions %d)", s.PreflightTimeout, pr.completed)
+			if !pr.answered {
+				s.debugf("probe: no answer within %s (late completions %d)", s.PreflightTimeout, pr.completed)
+			}
 			return pr
 		}
 	}

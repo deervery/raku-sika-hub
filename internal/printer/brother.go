@@ -37,6 +37,10 @@ type PrinterStatus struct {
 }
 
 type PrintResult struct {
+	// Set only for the rakuql submission, never inferred from CUPS state.
+	QLStart      time.Time
+	Expected     int
+	Verdict      *qlbackend.Result
 	State        string
 	JobID        string
 	Message      string

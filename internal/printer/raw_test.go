@@ -175,7 +175,7 @@ func TestPrintRaw_ReportsWhatThePrinterSaid(t *testing.T) {
 		{"cover open", &qlbackend.Result{Outcome: qlbackend.OutcomeFailed, Message: "カバーが開いています。カバーを閉じてください。", Reasons: []string{"cover-open-error"}}, "PRINTER_PAPER_ERROR: カバーが開いています", ""},
 		{"no completion", &qlbackend.Result{Outcome: qlbackend.OutcomeFailed, Message: "プリンタから印刷完了の知らせが届きませんでした（1 枚中 0 枚）。", Reasons: []string{"other-error"}}, "PRINTER_ERROR: プリンタから印刷完了の知らせが届きませんでした", ""},
 		{"mute printer", &qlbackend.Result{Outcome: qlbackend.OutcomeUnconfirmed, Message: "印刷データは送りましたが、プリンタが応答しないため印刷できたか確認できません。"}, "", "印刷できたか確認できません"},
-		{"no result file", nil, "", "印刷ジョブを送信しました。"},
+		{"no result file", nil, "", "完了通知を確認できません"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -193,9 +193,17 @@ exit 0
 			if tc.result != nil {
 				r := *tc.result
 				r.JobID = "7"
+				r.Pages = 1
+				// Stamp the fixture during submission, as the real backend does.
+				r.FinishedAt = time.Time{}
 				if err := qlbackend.WriteResult(results, r); err != nil {
 					t.Fatal(err)
 				}
+				t.Setenv("RESULT_FILE", filepath.Join(results, "7.json"))
+				writeStub(t, dir, "lp", `#!/bin/sh
+sed -i "s/0001-01-01T00:00:00Z/$(date -u +%Y-%m-%dT%H:%M:%S.%NZ)/" "$RESULT_FILE"
+echo "request id is Brother_QL_820NWB_raw-7 (1 file(s))"
+`)
 			}
 
 			logger, err := logging.New(t.TempDir(), logging.LevelInfo)
@@ -221,7 +229,7 @@ exit 0
 			}
 			// An unconfirmed print must not reach the tablet as "done", which
 			// it shows as 印刷しました.
-			if tc.name == "mute printer" {
+			if tc.name == "mute printer" || tc.name == "no result file" {
 				if res.State != "pending" || res.Diagnosis == nil || !res.Diagnosis.Blocking || res.Diagnosis.Code != DiagPrintUnconfirmed {
 					t.Fatalf("unconfirmed print reported as %+v", res)
 				}

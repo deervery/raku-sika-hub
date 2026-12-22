@@ -27,14 +27,16 @@ type fakePrinter struct {
 	// After a label: stop answering anything (silentAfterPrint), set error
 	// bits without saying so (errAfterPrint), or report the completion only
 	// once asked for the status (completeOnAsk).
-	silentAfterPrint bool
-	completeOnly     int // report only this many labels, then go quiet (still answering)
-	muteAfterError   bool // answer nothing once failOnPrint has been reported
-	errAfterPrint    *[2]byte
-	completeOnAsk    bool
-	askCompleted     bool
-	dropOnPrint  bool // disconnect when the first label is printed
-	coolFor      time.Duration // pause to cool the head before completing
+	silentAfterPrint   bool
+	completeOnly       int  // report only this many labels, then go quiet (still answering)
+	muteAfterError     bool // answer nothing once failOnPrint has been reported
+	errAfterPrint      *[2]byte
+	completeOnAsk      bool
+	completeAfterReply bool
+	stallAfterPhase    bool
+	askCompleted       bool
+	dropOnPrint        bool          // disconnect when the first label is printed
+	coolFor            time.Duration // pause to cool the head before completing
 
 	statusRequests int
 	printed        int
@@ -101,7 +103,7 @@ func (p *fakePrinter) interpret() {
 			}
 		case len(cmd) == 3 && cmd[0] == 0x1B && cmd[1] == 'i' && cmd[2] == 'S':
 			p.statusRequests++
-			if p.muted || (p.silentAfterPrint && p.printed > 0) {
+			if p.muted || ((p.silentAfterPrint || p.stallAfterPhase) && p.printed > 0) {
 				continue
 			}
 			if p.completeOnAsk && p.printed > 0 && !p.askCompleted {
@@ -120,6 +122,10 @@ func (p *fakePrinter) interpret() {
 				typ = TypeErrorOccurred
 			}
 			p.out = append(p.out, p.frame(typ, 0x00, e1, p.err2)...)
+			if p.completeAfterReply && p.printed > 0 && !p.askCompleted {
+				p.askCompleted = true
+				p.out = append(p.out, p.frame(TypePrintingCompleted, 0x01, 0, 0)...)
+			}
 		case cmd[0] == 0x0C || cmd[0] == 0x1A:
 			p.printed++
 			if p.muted || p.silentAfterPrint {
@@ -146,6 +152,9 @@ func (p *fakePrinter) interpret() {
 				continue
 			}
 			p.out = append(p.out, p.frame(TypePhaseChange, 0x01, 0, 0)...)
+			if p.stallAfterPhase {
+				continue
+			}
 			if p.coolFor > 0 {
 				cool := p.frame(TypeNotification, 0x01, 0, 0)
 				cool[22] = NotifyCoolingStarted

@@ -9,11 +9,12 @@ import (
 
 // SuccessResponse is a generic success JSON response.
 type SuccessResponse struct {
-	Status     string `json:"status"`
-	PrintState string `json:"printState,omitempty"`
-	JobID      string `json:"jobId,omitempty"`
-	Message    string `json:"message,omitempty"`
-	Copies     int    `json:"copies,omitempty"`
+	PrinterConfirmed bool   `json:"printerConfirmed,omitempty"`
+	Status           string `json:"status"`
+	PrintState       string `json:"printState,omitempty"`
+	JobID            string `json:"jobId,omitempty"`
+	Message          string `json:"message,omitempty"`
+	Copies           int    `json:"copies,omitempty"`
 	// Diagnosis is attached when a print did not complete, so the tablet can
 	// tell a wedged USB link from a backed-up queue instead of showing the
 	// same "送信しました" for both.

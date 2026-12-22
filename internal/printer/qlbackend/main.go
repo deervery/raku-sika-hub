@@ -126,6 +126,7 @@ func run(args []string, stdin io.Reader, stderr io.Writer, uri, sysRoot, resultD
 	if err != nil {
 		return finish(sender.fail(res, err.Error(), "other-error", nil))
 	}
+	sender.guard = deviceGuard(resultDir, uri)
 	return finish(sender.Send(ctx, dev, job, data))
 }
 

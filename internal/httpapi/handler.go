@@ -7,10 +7,12 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/deervery/raku-sika-hub/internal/logging"
 	"github.com/deervery/raku-sika-hub/internal/netadmin"
 	"github.com/deervery/raku-sika-hub/internal/printer"
+	"github.com/deervery/raku-sika-hub/internal/printer/qlbackend"
 	"github.com/deervery/raku-sika-hub/internal/scale"
 )
 
@@ -28,6 +30,7 @@ type Broadcaster interface {
 
 // PrintRequest is the JSON body for POST /printer/print and /printer/preview.
 type PrintRequest struct {
+	ReceiptID         string            `json:"receiptId,omitempty"`
 	ExperienceTraceID string            `json:"experienceTraceId,omitempty"`
 	Template          string            `json:"template"`
 	Copies            int               `json:"copies"`
@@ -36,6 +39,7 @@ type PrintRequest struct {
 
 // Handler holds references to all service components.
 type Handler struct {
+	lookups     printLookups
 	scaleClient *scale.Client
 	printer     *printer.Brother
 	scanner     ScannerClient
@@ -284,8 +288,23 @@ func (h *Handler) HandlePrinterPrint(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if req.ReceiptID != "" {
+		if !validLookup.MatchString(req.ReceiptID) {
+			writeError(w, http.StatusBadRequest, "INVALID_REQUEST", "印刷受付番号の形式が正しくありません。")
+			return
+		}
+		if status := h.lookups.reserve(req.ReceiptID, labelData.Copies, time.Now()); status != 0 {
+			writeError(w, status, "PRINT_NOT_SUBMITTED", "新たに印刷していません。前回の印刷結果と排紙を確認してください。")
+			return
+		}
+	}
 	labelData.ExperienceTraceID = req.ExperienceTraceID
 	printResult, err := h.printer.PrintLabel(*labelData)
+	// The originating page may already have gone away. Record the verdict
+	// before writing anything to its connection.
+	if req.ReceiptID != "" {
+		h.lookups.finish(req.ReceiptID, printResult, time.Now())
+	}
 	if err != nil {
 		code := classifyPrinterError(err)
 		writeError(w, http.StatusInternalServerError, code, err.Error())
@@ -303,11 +322,12 @@ func (h *Handler) HandlePrinterPrint(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := SuccessResponse{
-		Status:     "ok",
-		PrintState: printResult.State,
-		JobID:      printResult.JobID,
-		Copies:     labelData.Copies,
-		Message:    printResult.Message,
+		Status:           "ok",
+		PrintState:       printResult.State,
+		PrinterConfirmed: printResult.State == "done" && printResult.Verdict != nil && printResult.Verdict.Outcome == qlbackend.OutcomePrinted,
+		JobID:            printResult.JobID,
+		Copies:           labelData.Copies,
+		Message:          printResult.Message,
 	}
 	// "pending" means the job was accepted but never left the queue. Say why,
 	// so the operator is not left watching a spinner with no cause named.

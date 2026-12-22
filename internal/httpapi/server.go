@@ -66,6 +66,7 @@ func (s *Server) Start(ctx context.Context) error {
 	mux.HandleFunc("/scale/tare", s.handler.HandleScaleTare)
 	mux.HandleFunc("/scale/zero", s.handler.HandleScaleZero)
 	mux.HandleFunc("/printer/print", s.handler.HandlePrinterPrint)
+	mux.HandleFunc("/printer/requests/{receipt}/result", s.handler.HandlePrintLookup)
 	mux.HandleFunc("/printer/preview", s.handler.HandlePrinterPreview)
 	mux.HandleFunc("/printer/test", s.handler.HandlePrinterTest)
 	mux.HandleFunc("/printer/queue", s.handler.HandlePrinterQueue)

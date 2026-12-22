@@ -281,11 +281,11 @@ func TestSend_ErrorThatLeavesThePrinterMuteSaysToRestartIt(t *testing.T) {
 
 // The failure the tablet could not see before: the printer took the job but
 // never said it printed it.
-func TestSend_MissingCompletionIsAFailure(t *testing.T) {
+func TestSend_MissingCompletionIsUnconfirmed(t *testing.T) {
 	p := newFakePrinter()
 	p.noCompletion = true
 	res, _ := send(t, p, golden(t, "edges_696_x2.bin"))
-	if res.Outcome != OutcomeFailed || !strings.Contains(res.Message, "2 枚中 0 枚") {
+	if res.Outcome != OutcomeUnconfirmed || !strings.Contains(res.Message, "2 枚中 0 枚") {
 		t.Fatalf("result = %+v", res)
 	}
 }
@@ -297,7 +297,7 @@ func TestSend_MissingCompletionFromAPrinterThatStillAnswers(t *testing.T) {
 	p := newFakePrinter()
 	p.noCompletion = true
 	res, log := send(t, p, golden(t, "traceable_732.bin"))
-	if res.Outcome != OutcomeFailed || !strings.Contains(res.Message, "ラベルが出ていれば再送信は不要") ||
+	if res.Outcome != OutcomeUnconfirmed || !strings.Contains(res.Message, "ラベルが出ていれば再送信は不要") ||
 		strings.Contains(res.Message, "ロールが残っているか") {
 		t.Fatalf("result = %+v", res)
 	}
@@ -313,7 +313,7 @@ func TestSend_MissingCompletionFromAPrinterThatStoppedAnswering(t *testing.T) {
 	p := newFakePrinter()
 	p.silentAfterPrint = true
 	res, log := send(t, p, golden(t, "traceable_732.bin"))
-	if res.Outcome != OutcomeFailed || !strings.Contains(res.Message, "応答しなくなっています") ||
+	if res.Outcome != OutcomeUnconfirmed || !strings.Contains(res.Message, "応答しなくなっています") ||
 		!strings.Contains(res.Message, "プリンタの電源だけを入れ直し") || !strings.Contains(res.Message, "タブレットの電源は切らないでください") ||
 		!strings.Contains(res.Message, "ロールが残っているか") {
 		t.Fatalf("result = %+v", res)
@@ -383,7 +383,7 @@ func TestSend_StallMidJobIsNoticedPerLabel(t *testing.T) {
 	start := time.Now()
 	res := s.Send(context.Background(), p, job, data)
 	elapsed := time.Since(start)
-	if res.Outcome != OutcomeFailed || !strings.Contains(res.Message, "8 枚中 1 枚") {
+	if res.Outcome != OutcomeUnconfirmed || !strings.Contains(res.Message, "8 枚中 1 枚") {
 		t.Fatalf("result = %+v\n%s", res, log.String())
 	}
 	if limit := 3 * s.PerPageTimeout; elapsed > limit {
@@ -464,5 +464,45 @@ func TestSend_IgnoresAStaleErrorFromAnEarlierJob(t *testing.T) {
 	res, log := send(t, p, golden(t, "traceable_732.bin"))
 	if res.Outcome != OutcomePrinted {
 		t.Fatalf("result = %+v\n%s", res, log)
+	}
+}
+
+func TestLateCompletionAfterStatusReply(t *testing.T) {
+	p := newFakePrinter()
+	p.noCompletion, p.completeAfterReply = true, true
+	r, log := send(t, p, golden(t, "traceable_732.bin"))
+	if r.Outcome != OutcomePrinted || r.Completed != 1 || p.printed != 1 {
+		t.Fatalf("result=%+v writes=%d %s", r, p.printed, log)
+	}
+}
+
+func TestSilentAfterPhaseBlocksBlindFollowupUntilCleanPreflight(t *testing.T) {
+	dir := t.TempDir()
+	data := golden(t, "traceable_732.bin")
+	job, err := ParseJob(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run := func(p *fakePrinter) Result {
+		s := testSender(new(bytes.Buffer))
+		s.guard = deviceGuard(dir, "printer-a")
+		return s.Send(context.Background(), p, job, data)
+	}
+	stalled := newFakePrinter()
+	stalled.stallAfterPhase = true
+	if r := run(stalled); r.Outcome != OutcomeUnconfirmed || !r.SilentAfterSend || r.Completed != 0 || stalled.printed != 1 {
+		t.Fatal(r)
+	}
+	if deviceGuard(dir, "printer-b").active() {
+		t.Fatal("unrelated device blocked")
+	}
+	silent := newFakePrinter()
+	silent.muted = true
+	if r := run(silent); r.Outcome != OutcomeFailed || silent.printed != 0 || !strings.Contains(r.Message, "送りませんでした") {
+		t.Fatal(r)
+	}
+	healthy := newFakePrinter()
+	if r := run(healthy); r.Outcome != OutcomePrinted || healthy.printed != 1 || deviceGuard(dir, "printer-a").active() {
+		t.Fatal(r)
 	}
 }

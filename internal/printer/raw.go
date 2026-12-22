@@ -111,6 +111,7 @@ func (b *Brother) printRaw(status PrinterStatus, pngPath string, copies int, tim
 		status.SelectedName, status.Model, copies, img.Bounds().Dx(), img.Bounds().Dy(), len(data), !b.noRollCheck)
 
 	// -o raw: no filters at all; the bytes reach the backend as written.
+	submitted := time.Now()
 	out, err := exec.Command("lp", "-d", status.SelectedName, "-o", "raw", f.Name()).CombinedOutput()
 	b.logger.Info("lp output (raw label print, printer=%q): %s", status.SelectedName, strings.TrimSpace(string(out)))
 	if err != nil {
@@ -119,12 +120,18 @@ func (b *Brother) printRaw(status PrinterStatus, pngPath string, copies int, tim
 	timing.mark("spool-submitted", "accepted")
 	jobID := parseSubmittedJobID(string(out))
 	if jobID == "" {
+		if usesQLBackend(status.DeviceURI) {
+			return unknownPrint(PrintResult{}, "受付番号を確認できません。排紙と印刷キューを確認してください。"), nil
+		}
 		return PrintResult{State: "done", Message: "印刷ジョブを送信しました。"}, nil
 	}
 	result, err := b.verifySubmittedJob(status.SelectedName, jobID, rawConfirmWait(status.DeviceURI, copies))
 	timing.mark("queue-verified", "returned")
+	if usesQLBackend(status.DeviceURI) {
+		result.JobID, result.QLStart, result.Expected = jobID, submitted, copies
+	}
 	if err != nil {
-		return PrintResult{}, err
+		return result, err
 	}
 	b.logger.Info("raw print state: job=%s state=%s printer_state=%s", result.JobID, result.State, result.PrinterState)
 	if result.State == "done" && usesQLBackend(status.DeviceURI) {
@@ -199,10 +206,11 @@ func (b *Brother) confirmWithPrinter(result PrintResult, timings ...*printTiming
 			break
 		}
 	}
-	if err != nil || !ok {
-		b.logger.Warn("no printer result for job %s (err=%v); reporting the CUPS state only", result.JobID, err)
-		return result, nil
+	if err != nil || !ok || !result.MatchesVerdict(res, time.Now()) {
+		b.logger.Warn("no matching printer result for job %s (err=%v)", result.JobID, err)
+		return unknownPrint(result, "プリンタの完了通知を確認できません。排紙と印刷キューを確認してください。"), nil
 	}
+	result.Verdict = &res
 	b.logger.Info("printer result: job=%s outcome=%s completed=%d/%d message=%s", result.JobID, res.Outcome, res.Completed, res.Pages, res.Message)
 	switch res.Outcome {
 	case qlbackend.OutcomePrinted:
@@ -210,26 +218,31 @@ func (b *Brother) confirmWithPrinter(result PrintResult, timings ...*printTiming
 		result.Message = "印刷しました。"
 		return result, nil
 	case qlbackend.OutcomeUnconfirmed:
-		// Not "done": the tablet shows "done" as 印刷しました. Report it as a
-		// blocking state so the operator checks the tray.
-		result.State = "pending"
-		result.Message = res.Message
-		result.Diagnosis = &Diagnosis{
-			Code:     DiagPrintUnconfirmed,
-			Blocking: true,
-			Title:    "印刷できたか確認できません",
-			Detail:   res.Message,
-			Action:   "ラベルが出ていなければ、プリンタの電源だけを入れ直してから（タブレットの電源は切らないでください）再送信してください。",
-		}
-		return result, nil
+		return unknownPrint(result, res.Message), nil
 	case qlbackend.OutcomeCanceled:
-		return PrintResult{}, fmt.Errorf("PRINTER_ERROR: 印刷が取り消されました。")
+		return result, fmt.Errorf("PRINTER_ERROR: 印刷が取り消されました。")
 	default:
 		if isPaperReason(res.Reasons) {
-			return PrintResult{}, fmt.Errorf("PRINTER_PAPER_ERROR: %s", res.Message)
+			return result, fmt.Errorf("PRINTER_PAPER_ERROR: %s", res.Message)
 		}
-		return PrintResult{}, fmt.Errorf("PRINTER_ERROR: %s", res.Message)
+		return result, fmt.Errorf("PRINTER_ERROR: %s", res.Message)
 	}
+}
+
+// MatchesVerdict rejects stale result files after CUPS number reuse.
+func (r PrintResult) MatchesVerdict(v qlbackend.Result, now time.Time) bool {
+	return !r.QLStart.IsZero() && v.JobID == jobNumber(r.JobID) &&
+		!v.FinishedAt.Before(r.QLStart) && !v.FinishedAt.After(now) &&
+		r.Expected > 0 && v.Pages == r.Expected && v.Completed >= 0 && v.Completed <= v.Pages &&
+		(v.Outcome != qlbackend.OutcomePrinted || v.Completed == v.Pages)
+}
+
+func unknownPrint(r PrintResult, message string) PrintResult {
+	r.State = "pending"
+	r.Message = message
+	r.Diagnosis = &Diagnosis{Code: DiagPrintUnconfirmed, Blocking: true, Title: "印刷できたか確認できません", Detail: message,
+		Action: "そのまま再送せず、排紙と印刷キューを確認し、不足分だけ印刷してください。"}
+	return r
 }
 
 func isPaperReason(reasons []string) bool {
